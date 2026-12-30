@@ -18,6 +18,40 @@ from astrbot.api import logger, AstrBotConfig
 from .jev_client import JevClient, image_components, image_source, number
 
 
+def _extract_wake_prefix(event: AstrMessageEvent, stripped_text: str, req=None) -> str:
+    """提取被 AstrBot 唤醒检测阶段剥离的唤醒词前缀。"""
+    if not stripped_text:
+        return ""
+    candidates: list[str] = []
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None:
+        raw_str = getattr(msg_obj, "message_str", None)
+        if isinstance(raw_str, str) and raw_str.strip():
+            candidates.append(raw_str.strip())
+        components = getattr(msg_obj, "message", None)
+        if isinstance(components, (list, tuple)):
+            plain_parts = [
+                comp.text
+                for comp in components
+                if isinstance(getattr(comp, "text", None), str)
+                and (
+                    getattr(comp, "type", None) == "Plain"
+                    or type(comp).__name__ == "Plain"
+                )
+            ]
+            joined = "".join(plain_parts).strip()
+            if joined:
+                candidates.append(joined)
+    if req is not None:
+        prompt = getattr(req, "prompt", None)
+        if isinstance(prompt, str) and prompt.strip():
+            candidates.append(prompt.strip())
+    for raw in candidates:
+        if raw.endswith(stripped_text) and len(raw) > len(stripped_text):
+            return raw[: len(raw) - len(stripped_text)]
+    return ""
+
+
 @dataclass
 class MessageBuffer:
     """消息缓冲区，用于存储用户未完成的消息"""
@@ -25,10 +59,19 @@ class MessageBuffer:
     messages: list = field(default_factory=list)
     images: list = field(default_factory=list)
     image_urls: list[str] = field(default_factory=list)
+    wake_prefix: str = ""
     last_update: float = field(default_factory=time.time)
     event: Optional[AstrMessageEvent] = None  # 保存最后一个event用于超时发送
 
-    def add(self, message: str, event: AstrMessageEvent = None, image_urls=None):
+    def add(
+        self,
+        message: str,
+        event: AstrMessageEvent = None,
+        image_urls=None,
+        wake_prefix: str = "",
+    ):
+        if wake_prefix and not self.wake_prefix:
+            self.wake_prefix = wake_prefix
         if message:
             self.messages.append(message)
         self.last_update = time.time()
@@ -46,13 +89,22 @@ class MessageBuffer:
             if source and source not in self.image_urls:
                 self.image_urls.append(source)
 
-    def get_full_text(self) -> str:
-        return " ".join(self.messages)
+    def get_full_text(self, include_wake_prefix: bool = False) -> str:
+        merged = " ".join(self.messages)
+        if (
+            include_wake_prefix
+            and self.wake_prefix
+            and merged
+            and not merged.startswith(self.wake_prefix)
+        ):
+            return f"{self.wake_prefix}{merged}"
+        return merged
 
     def clear(self):
         self.messages = []
         self.images = []
         self.image_urls = []
+        self.wake_prefix = ""
         self.last_update = time.time()
         self.event = None
 
@@ -157,6 +209,7 @@ class DebouncePlugin(Star):
 
         # 跳过防抖的消息ID集合（伪造的消息）
         self.skip_debounce_msg_ids: set = set()
+        self.skip_debounce_prompts: Dict[str, str] = {}
 
         # 正在处理LLM请求的会话集合
         self.pending_llm_sessions: set = set()
@@ -372,6 +425,7 @@ class DebouncePlugin(Star):
 
         session_id = event.message_obj.session_id
         message_text = event.message_str.strip()
+        wake_prefix = _extract_wake_prefix(event, message_text, req)
         msg_id = event.message_obj.message_id
 
         # 清除等待记录（当前消息获得了锁）
@@ -386,7 +440,7 @@ class DebouncePlugin(Star):
                 return
             # 将消息加入buffer，确保它能与后续消息合并
             buffer = self._get_buffer(session_id)
-            buffer.add(message_text, event, req.image_urls)
+            buffer.add(message_text, event, req.image_urls, wake_prefix=wake_prefix)
             # 标记为等待状态，以便后续消息能合并
             self.waiting_sessions.add(session_id)
             logger.debug(
@@ -412,6 +466,11 @@ class DebouncePlugin(Star):
         # 跳过伪造消息（已经是超时后主动发送的，直接通过）
         if msg_id in self.skip_debounce_msg_ids:
             self.skip_debounce_msg_ids.remove(msg_id)
+            saved_prompt = self.skip_debounce_prompts.pop(msg_id, "")
+            if saved_prompt and getattr(req, "prompt", None) != saved_prompt:
+                current_prompt = (getattr(req, "prompt", "") or "").strip()
+                if current_prompt and saved_prompt.endswith(current_prompt):
+                    req.prompt = saved_prompt
             # 标记正在处理LLM请求
             self.pending_llm_sessions.add(session_id)
             logger.debug(f"[Debounce] 伪造消息直接通过: {session_id}")
@@ -428,7 +487,7 @@ class DebouncePlugin(Star):
         )
 
         if should_merge:
-            buffer.add(message_text, event, req.image_urls)
+            buffer.add(message_text, event, req.image_urls, wake_prefix=wake_prefix)
             req.image_urls = list(buffer.image_urls)
             logger.debug(
                 f"消息已添加到缓冲区: {session_id}, buffer消息数: {len(buffer.messages)}"
@@ -448,7 +507,7 @@ class DebouncePlugin(Star):
                 self.waiting_sessions.discard(session_id)
 
                 # 直接发送合并消息
-                full_text = buffer.get_full_text()
+                full_text = buffer.get_full_text(include_wake_prefix=True)
                 req.prompt = full_text
                 logger.debug(
                     f"[Debounce] 多条消息合并直接发送（跳过判断）: {full_text}"
@@ -487,7 +546,7 @@ class DebouncePlugin(Star):
                 self.waiting_sessions.discard(session_id)
 
                 # 修改 ProviderRequest 的 prompt 为合并后的完整文本
-                req.prompt = full_text
+                req.prompt = buffer.get_full_text(include_wake_prefix=True)
                 logger.debug(f"[Debounce] 合并消息发送: {full_text}")
 
                 # 注意：不清空buffer！等LLM成功响应后再清空
@@ -512,7 +571,7 @@ class DebouncePlugin(Star):
                 return
 
         # 首次收到消息，添加到buffer
-        buffer.add(message_text, event, req.image_urls)
+        buffer.add(message_text, event, req.image_urls, wake_prefix=wake_prefix)
         req.image_urls = list(buffer.image_urls)
         full_text = buffer.get_full_text()
 
@@ -613,6 +672,7 @@ class DebouncePlugin(Star):
         self.pending_llm_sessions.clear()
         self.discard_next_response.clear()
         self.skip_debounce_msg_ids.clear()
+        self.skip_debounce_prompts.clear()
         self.waiting_sessions.clear()
         self.waiting_msg_ids.clear()
         self.should_cancel_msg_ids.clear()
@@ -634,7 +694,7 @@ class DebouncePlugin(Star):
                 return
 
             # 超时了，获取缓存的消息和event
-            full_text = buffer.get_full_text()
+            full_text = buffer.get_full_text(include_wake_prefix=True)
             saved_event = buffer.event
             saved_images = list(buffer.images)
 
@@ -701,6 +761,7 @@ class DebouncePlugin(Star):
 
             # 标记这个消息需要跳过防抖
             self.skip_debounce_msg_ids.add(new_message.message_id)
+            self.skip_debounce_prompts[new_message.message_id] = message_text
             replay_id = new_message.message_id
 
             # 伪造事件并提交
@@ -716,6 +777,7 @@ class DebouncePlugin(Star):
         except Exception as e:
             if replay_id is not None:
                 self.skip_debounce_msg_ids.discard(replay_id)
+                self.skip_debounce_prompts.pop(replay_id, None)
             logger.error(f"[Debounce] 伪造事件失败: {e}")
             import traceback
 

@@ -279,3 +279,45 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         active = list(self.plugin.monitor_tasks.values())
         await self.plugin.terminate()
         self.assertTrue(all(task.done() for task in active))
+
+    async def test_timeout_replay_preserves_wake_prefix(self):
+        self.plugin.classifier.client.evaluate = AsyncMock(
+            return_value={"complete": {"noul": 0.1}}
+        )
+        event = Event("给我做个网页", "1")
+        event.message_obj.message_str = "AAA给我做个网页"
+        event.message_obj.message = [
+            types.SimpleNamespace(type="Plain", text="AAA给我做个网页")
+        ]
+        request = types.SimpleNamespace(prompt="给我做个网页", image_urls=[])
+        await self.plugin.on_waiting_llm_request(event)
+        await self.plugin.on_llm_request(event, request)
+        self.assertTrue(event.stopped)
+
+        self.plugin._send_fake_event = AsyncMock(return_value=True)
+        await self.plugin._monitor_session("test", 0)
+        self.plugin._send_fake_event.assert_awaited_once()
+        replayed_text = self.plugin._send_fake_event.call_args.args[1]
+        self.assertEqual(replayed_text, "AAA给我做个网页")
+
+    async def test_merged_messages_preserve_wake_prefix_on_direct_send(self):
+        self.plugin.classifier.client.evaluate = AsyncMock(
+            side_effect=[
+                {"complete": {"noul": 0.1}},
+                {"complete": {"noul": 0.95}},
+            ]
+        )
+        first = Event("如果明天", "1")
+        first.message_obj.message_str = "AAA如果明天"
+        first.message_obj.message = [
+            types.SimpleNamespace(type="Plain", text="AAA如果明天")
+        ]
+        await self.plugin.on_waiting_llm_request(first)
+        await self.plugin.on_llm_request(
+            first, types.SimpleNamespace(prompt="如果明天", image_urls=[])
+        )
+        self.assertTrue(first.stopped)
+
+        second, request = await self.submit("不下雨就给我做个网页", "2")
+        self.assertFalse(second.stopped)
+        self.assertEqual(request.prompt, "AAA如果明天 不下雨就给我做个网页")
