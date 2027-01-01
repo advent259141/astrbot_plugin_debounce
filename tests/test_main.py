@@ -75,6 +75,9 @@ class Event:
     def is_private_chat(self):
         return True
 
+    def is_stopped(self):
+        return self.stopped
+
     def stop_event(self):
         self.stopped = True
 
@@ -130,16 +133,13 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(third.stopped)
         self.assertEqual(request.prompt, "如果明天 不下雨 我们去爬山吧")
         self.assertEqual(client.evaluate.await_count, 3)
-        self.assertFalse(
-            self.plugin.monitor_tasks
-        )  # timeout=0 disables automatic sending
         state, questions = client.evaluate.call_args.args
         self.assertEqual(state["message"], request.prompt)
         self.assertEqual(questions["complete"]["type"], "noul")
         await self.plugin.on_llm_response(
             third, types.SimpleNamespace(completion_text="好")
         )
-        self.assertEqual(self.plugin.buffers["test"].messages, [])
+        self.assertFalse(self.plugin.buffers)
 
     async def test_failure_submits_all_buffered_messages(self):
         self.plugin.classifier.client.evaluate = AsyncMock(
@@ -161,7 +161,7 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
 
         self.plugin.classifier.predict = slow_judgment
         first_task = asyncio.create_task(self.submit("如果明天", "1"))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 2)
         second = Event("不下雨我们去爬山", "2")
         await self.plugin.on_waiting_llm_request(second)
         release.set()
@@ -172,17 +172,61 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second.stopped)
         self.assertEqual(request.prompt, "如果明天 不下雨我们去爬山")
 
-    async def test_cancelled_monitor_does_not_remove_replacement(self):
+    async def start_waiting(self, text, message_id):
         self.plugin.config["timeout_seconds"] = 10
+        started = asyncio.Event()
+
+        async def incomplete(_text):
+            started.set()
+            return 0.1, 0.1
+
+        self.plugin.classifier.predict = incomplete
+        task = asyncio.create_task(self.submit(text, message_id))
+        await asyncio.wait_for(started.wait(), 2)
+        self.assertFalse(task.done())
+        return task
+
+    async def test_new_arrival_wakes_waiter_before_acquiring_session_lock(self):
+        first = await self.start_waiting("如果明天", "1")
+        second = Event("天气晴朗", "2")
+        third = Event("就去远足", "3")
+        await self.plugin.on_waiting_llm_request(second)
+        await self.plugin.on_waiting_llm_request(third)
+        # Neither queued request can enter until the first one releases the lock.
+        old, _ = await asyncio.wait_for(first, 2)
+        self.assertTrue(old.stopped)
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        request = types.SimpleNamespace(prompt=third.message_str, image_urls=[])
+        await self.plugin.on_llm_request(third, request)
+        await self.plugin.on_llm_request(
+            second, types.SimpleNamespace(prompt=second.message_str, image_urls=[])
+        )
+        self.assertTrue(second.stopped)
+        self.assertFalse(third.stopped)
+        self.assertEqual(request.prompt, "如果明天 天气晴朗 就去远足")
+
+    async def test_arrival_at_timeout_cannot_submit_both_requests(self):
+        self.plugin.config.update(timeout_seconds=10, classifier_backend="onnx")
         self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
-        await self.submit("如果", "1")
-        old = self.plugin.monitor_tasks["test"]
-        await asyncio.sleep(0)
-        await self.submit("明天", "2")
-        new = self.plugin.monitor_tasks["test"]
-        self.assertIsNot(old, new)
-        await asyncio.gather(old, return_exceptions=True)
-        self.assertIs(self.plugin.monitor_tasks["test"], new)
+        second = Event("请补充说明", "2")
+
+        arrived = asyncio.Event()
+
+        async def timeout_with_arrival(waiter, timeout):
+            waiter.close()
+            arrived.set()
+            await self.plugin.on_waiting_llm_request(second)
+            raise asyncio.TimeoutError
+
+        with patch.object(asyncio, "wait_for", timeout_with_arrival):
+            first, _ = await self.submit("还有疑问", "1")
+        self.assertTrue(arrived.is_set())
+        self.assertTrue(first.stopped)
+        request = types.SimpleNamespace(prompt=second.message_str, image_urls=[])
+        await self.plugin.on_llm_request(second, request)
+        self.assertFalse(second.stopped)
+        self.assertEqual(request.prompt, "还有疑问 请补充说明")
+        self.plugin.classifier.predict.assert_awaited_once()
 
     async def test_bad_probability_falls_back_to_submission(self):
         self.plugin.classifier.client.evaluate = AsyncMock(
@@ -221,8 +265,7 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.on_llm_response(
             event, types.SimpleNamespace(completion_text="不同")
         )
-        self.assertEqual(self.plugin.buffers["test"].images, [])
-        self.assertEqual(self.plugin.buffers["test"].image_urls, [])
+        self.assertFalse(self.plugin.buffers)
 
     async def test_picture_service_failure_preserves_images(self):
         picture = types.SimpleNamespace(type="Image", file="base64://first")
@@ -239,24 +282,68 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
             return_value={"complete": {"noul": 0.1}}
         )
         await self.submit("看这张图", "1", [picture])
-        await self.submit("我想知道", "2")
-        self.plugin._send_fake_event = AsyncMock()
-        await self.plugin._monitor_session("test", 0)
-        self.assertEqual(
-            self.plugin._send_fake_event.call_args.kwargs["images"], [picture]
-        )
+        self.plugin.config["timeout_seconds"] = 0.01
+        event, request = await self.submit("我想知道", "2")
+        self.assertFalse(event.stopped)
+        self.assertEqual(request.prompt, "看这张图 我想知道")
+        self.assertEqual(request.image_urls, [picture.file])
 
-    async def test_failed_replay_keeps_text_and_pictures_buffered(self):
-        picture = types.SimpleNamespace(type="Image", file="base64://first")
-        self.plugin.classifier.client.evaluate = AsyncMock(
-            return_value={"complete": {"noul": 0.1}}
-        )
-        await self.submit("看这张图", "1", [picture])
-        self.plugin._send_fake_event = AsyncMock(return_value=False)
-        await self.plugin._monitor_session("test", 0)
-        self.assertEqual(self.plugin.buffers["test"].images, [picture])
-        self.assertEqual(self.plugin.buffers["test"].get_full_text(), "看这张图")
-        self.assertIn("test", self.plugin.waiting_sessions)
+    async def test_timeout_continues_original_request_until_response(self):
+        self.plugin.config.update(timeout_seconds=0.01, classifier_backend="onnx")
+        self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
+        event = Event("如果明天")
+        request = types.SimpleNamespace(prompt="模板 如果明天", image_urls=[])
+        await self.plugin.on_waiting_llm_request(event)
+        await self.plugin.on_llm_request(event, request)
+        self.assertFalse(event.stopped)
+        self.assertEqual(request.prompt, "模板 如果明天")
+        self.assertEqual(self.plugin.buffers["test"].messages, ["如果明天"])
+        response = types.SimpleNamespace(completion_text="请继续")
+        await self.plugin.on_llm_response(event, response)
+        self.assertEqual(response.completion_text, "请继续")
+        self.assertFalse(self.plugin.buffers)
+
+    async def test_old_response_before_new_request_retains_text(self):
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        first, _ = await self.submit("周末行程", "1")
+        second = Event("需要调整", "2")
+        await self.plugin.on_waiting_llm_request(second)
+        old = types.SimpleNamespace(completion_text="旧回复")
+        await self.plugin.on_llm_response(first, old)
+        self.assertEqual(old.completion_text, "")
+        request = types.SimpleNamespace(prompt="模板 需要调整", image_urls=[])
+        await self.plugin.on_llm_request(second, request)
+        self.assertEqual(request.prompt, "周末行程 模板 需要调整")
+        self.assertFalse(second.stopped)
+
+    async def test_late_response_only_suppresses_superseded_request(self):
+        self.plugin.config.update(cancel_on_new_message=True, timeout_seconds=0.01)
+        self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
+        first, _ = await self.submit("周末行程", "1")
+        self.assertFalse(first.stopped)
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        second, request = await self.submit("需要调整", "2")
+        self.assertEqual(request.prompt, "周末行程 需要调整")
+        new = types.SimpleNamespace(completion_text="新回复")
+        old = types.SimpleNamespace(completion_text="旧回复")
+        await self.plugin.on_llm_response(second, new)
+        await self.plugin.on_llm_response(first, old)
+        self.assertEqual((new.completion_text, old.completion_text), ("新回复", ""))
+        self.assertFalse(self.plugin.buffers)
+
+    async def test_cancel_disabled_keeps_active_requests_independent(self):
+        self.plugin.config["cancel_on_new_message"] = False
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        first, _ = await self.submit("周末行程", "1")
+        second, request = await self.submit("下周计划", "2")
+        self.assertEqual(request.prompt, "下周计划")
+        old = types.SimpleNamespace(completion_text="旧回复")
+        new = types.SimpleNamespace(completion_text="新回复")
+        await self.plugin.on_llm_response(first, old)
+        self.assertEqual(self.plugin.buffers["test"].messages, ["下周计划"])
+        await self.plugin.on_llm_response(second, new)
+        self.assertEqual((old.completion_text, new.completion_text), ("旧回复", "新回复"))
+        self.assertFalse(self.plugin.buffers)
 
     async def test_disabled_plugin_does_not_call_jev(self):
         self.plugin.config["enabled"] = False
@@ -264,18 +351,79 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         await self.submit("hello", "1")
         self.plugin.classifier.predict.assert_not_awaited()
 
-    async def test_timeout_flushes_and_unload_cancels_monitors(self):
-        self.plugin.config["timeout_seconds"] = 10
-        self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
-        await self.submit("如果", "1")
-        task = self.plugin.monitor_tasks["test"]
-        self.plugin._send_fake_event = AsyncMock()
-        await self.plugin._monitor_session("test", 0)
-        self.plugin._send_fake_event.assert_awaited_once()
-        # The manual monitor is only used to exercise timeout behavior.
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        await self.submit("然后", "2")
-        active = list(self.plugin.monitor_tasks.values())
+    async def test_unload_stops_waiter(self):
+        task = await self.start_waiting("如果明天", "1")
         await self.plugin.terminate()
-        self.assertTrue(all(task.done() for task in active))
+        event, _ = await asyncio.wait_for(task, 2)
+        self.assertTrue(event.stopped)
+        self.assertFalse(self.plugin.buffers)
+
+    async def test_cancelling_wait_does_not_reuse_abandoned_text(self):
+        task = await self.start_waiting("已经取消", "1")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        _, request = await self.submit("独立问题", "2")
+        self.assertEqual(request.prompt, "独立问题")
+
+    async def test_messages_stopped_by_other_hooks_are_not_merged(self):
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        blocked = Event("未通过的输入", "1")
+        blocked.message_obj.message = [
+            types.SimpleNamespace(type="Image", file="base64://blocked")
+        ]
+        await self.plugin.on_waiting_llm_request(blocked)
+        blocked.stop_event()
+        active, request = await self.submit("独立问题", "2")
+        self.assertEqual(request.prompt, "独立问题")
+        self.assertFalse(request.image_urls)
+        self.plugin.classifier.predict.assert_awaited_once_with("独立问题")
+        # A later request hook can still reject the active event.
+        active.stop_event()
+        _, request = await self.submit("另一问题", "3")
+        self.assertEqual(request.prompt, "另一问题")
+
+    async def test_request_only_runner_keeps_prepared_images(self):
+        self.plugin.classifier.predict = AsyncMock(side_effect=[(0.1, 0.1), (1, 1)])
+        first = Event("请比较", "1")
+        first.message_obj.message = [
+            types.SimpleNamespace(type="Image", file="original.png")
+        ]
+        await self.plugin.on_llm_request(
+            first, types.SimpleNamespace(prompt="请比较", image_urls=["base64://ready"])
+        )
+        self.assertTrue(first.stopped)
+        second = Event("这组图片", "2")
+        request = types.SimpleNamespace(prompt=second.message_str, image_urls=[])
+        await self.plugin.on_llm_request(second, request)
+        self.assertFalse(second.stopped)
+        self.assertEqual(request.prompt, "请比较 这组图片")
+        self.assertEqual(request.image_urls, ["base64://ready"])
+
+    async def test_unqualified_arrival_does_not_cancel_active_reply(self):
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        first, _ = await self.submit("周末行程", "1")
+        self.plugin.context = types.SimpleNamespace(
+            get_config=lambda **_: {"provider_settings": {"wake_prefix": "ask "}}
+        )
+        other = Event("普通消息", "2")
+        other.unified_msg_origin = "test"
+        other.get_platform_name = lambda: "test"
+        await self.plugin.on_waiting_llm_request(other)
+        reply = types.SimpleNamespace(completion_text="行程如下")
+        await self.plugin.on_llm_response(first, reply)
+        self.assertEqual(reply.completion_text, "行程如下")
+        self.assertFalse(self.plugin.buffers)
+
+    async def test_equal_message_ids_in_different_origins_are_independent(self):
+        self.plugin.classifier.predict = AsyncMock(return_value=(1, 1))
+        events = [Event("第一段"), Event("第二段")]
+        for index, event in enumerate(events):
+            event.unified_msg_origin = f"platform-{index}:FriendMessage:test"
+            await self.plugin.on_waiting_llm_request(event)
+        for event in events:
+            request = types.SimpleNamespace(prompt=event.message_str, image_urls=[])
+            await self.plugin.on_llm_request(event, request)
+            self.assertFalse(event.stopped)
+            self.assertEqual(request.prompt, event.message_str)
