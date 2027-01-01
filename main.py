@@ -4,9 +4,9 @@ AstrBot 消息防抖插件
 """
 
 import os
-import time
 import asyncio
 from typing import Dict, Optional
+from weakref import WeakKeyDictionary, WeakValueDictionary, ref
 from dataclasses import dataclass, field
 
 from astrbot.api.event import filter, AstrMessageEvent
@@ -19,47 +19,33 @@ from .jev_client import JevClient, image_components, image_source, number
 
 
 @dataclass
+class Fragment:
+    """原始图文用于跨事件合并，当前请求仍优先使用平台处理后的内容。"""
+
+    text: str
+    images: list
+    urls: list[str]
+    source_event: Optional[ref]
+
+    def available(self):
+        # 仅本插件主动缓存，或已收到匹配响应的片段可以脱离原事件。
+        if self.source_event is None:
+            return True
+        event = self.source_event()
+        return event is not None and not event.is_stopped()
+
+
+@dataclass
 class MessageBuffer:
-    """消息缓冲区，用于存储用户未完成的消息"""
+    """一次请求只持有自己的列表和唤醒信号。"""
 
-    messages: list = field(default_factory=list)
-    images: list = field(default_factory=list)
-    image_urls: list[str] = field(default_factory=list)
-    last_update: float = field(default_factory=time.time)
-    event: Optional[AstrMessageEvent] = None  # 保存最后一个event用于超时发送
+    parts: list[Fragment]
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    stage: str = "queued"
 
-    def add(self, message: str, event: AstrMessageEvent = None, image_urls=None):
-        if message:
-            self.messages.append(message)
-        self.last_update = time.time()
-        if event:
-            self.event = event
-            known = {image_source(image) for image in self.images}
-            for image in image_components(event):
-                if image_source(image) not in known:
-                    self.images.append(image)
-                    known.add(image_source(image))
-        sources = image_urls or [
-            image_source(image) for image in image_components(event)
-        ]
-        for source in sources:
-            if source and source not in self.image_urls:
-                self.image_urls.append(source)
-
-    def get_full_text(self) -> str:
-        return " ".join(self.messages)
-
-    def clear(self):
-        self.messages = []
-        self.images = []
-        self.image_urls = []
-        self.last_update = time.time()
-        self.event = None
-
-    def is_timeout(self, timeout_seconds: int) -> bool:
-        if timeout_seconds <= 0:
-            return False
-        return time.time() - self.last_update > timeout_seconds
+    @property
+    def messages(self):
+        return [part.text for part in self.parts if part.text]
 
 
 class SentenceClassifier:
@@ -146,29 +132,12 @@ class DebouncePlugin(Star):
         super().__init__(context)
         self.config = config
 
-        # 消息缓冲区 {session_id: MessageBuffer}
-        self.buffers: Dict[str, MessageBuffer] = {}
-
-        # 正在等待中的会话集合（等待更多消息）
-        self.waiting_sessions: set = set()
-
-        # 后台监控任务集合 {session_id: Task}
-        self.monitor_tasks: Dict[str, asyncio.Task] = {}
-
-        # 跳过防抖的消息ID集合（伪造的消息）
-        self.skip_debounce_msg_ids: set = set()
-
-        # 正在处理LLM请求的会话集合
-        self.pending_llm_sessions: set = set()
-
-        # 需要丢弃下一个响应的会话集合（简化：只需要标记，不需要计数）
-        self.discard_next_response: set = set()
-
-        # 正在等待session lock的消息ID {session_id: msg_id}
-        self.waiting_msg_ids: Dict[str, str] = {}
-
-        # 应该被取消的消息ID集合（在on_llm_request中直接取消）
-        self.should_cancel_msg_ids: set = set()
+        # 按原事件匹配响应。事件释放后，未收到响应的批次也随之释放。
+        self._requests = WeakKeyDictionary()
+        self.buffers = WeakValueDictionary()
+        # 仅 timeout=0 时需要在原事件结束后继续持有缓存。
+        self._buffered: Dict[str, MessageBuffer] = {}
+        self._closed = False
 
         # 分类器（延迟加载）
         self.classifier = None
@@ -179,16 +148,9 @@ class DebouncePlugin(Star):
         # 使用 StarTools 获取数据目录
         self.data_dir = StarTools.get_data_dir()
 
-        # 超时检查任务
-        self._timeout_task: Optional[asyncio.Task] = None
-
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self):
         """AstrBot 加载完成后的初始化"""
-        # 启动后台清理任务
-        self._timeout_task = asyncio.create_task(self._timeout_checker())
-        logger.debug("消息防抖插件后台任务已启动")
-
         # 异步预加载模型
         try:
             await self._load_classifier_async()
@@ -299,425 +261,179 @@ class DebouncePlugin(Star):
             logger.warning(f"防抖判断失败（{type(exc).__name__}），提交已缓存消息")
             return 1.0
 
-    def _get_buffer(self, session_id: str) -> MessageBuffer:
-        """获取或创建消息缓冲区"""
-        if session_id not in self.buffers:
-            self.buffers[session_id] = MessageBuffer()
-        return self.buffers[session_id]
+    def _enabled(self, event):
+        if self._closed or not self.config.get("enabled", True) or event.is_stopped():
+            return False
+        if getattr(event, "event_kind", "message") != "message":
+            return False
+        scope = self.config.get("usage_scope", "both")
+        return scope == "both" or scope == (
+            "private" if event.is_private_chat() else "group"
+        )
+
+    @staticmethod
+    def _session(event):
+        origin = getattr(event, "unified_msg_origin", None)
+        return origin or event.message_obj.session_id
+
+    def _claim(self, event, text, urls=None):
+        """在首次 await 前交接，同一个会话只有最新请求能结束等待。"""
+        session = self._session(event)
+        old = self.buffers.get(session) or self._buffered.get(session)
+        parts = []
+        if old and (
+            old.stage != "active"
+            or (
+                self.config.get("cancel_on_new_message", True)
+                and old.parts[-1].available()
+            )
+        ):
+            parts = [part for part in old.parts if part.available()]
+            old.changed.set()
+        images = image_components(event)
+        sources = urls or [image_source(image) for image in images]
+        parts.append(Fragment(text, images, [s for s in sources if s], ref(event)))
+        batch = MessageBuffer(parts)
+        self.buffers[session] = self._requests[event] = batch
+        return batch
 
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
-        """即将调用 LLM 时的通知（在 session lock 之前）- 用于检测新消息到达"""
-
-        # 检查是否启用
-        if not self.config.get("enabled", True):
+        """在会话锁之前唤醒旧请求，不能等新请求也拿到锁。"""
+        if not self._enabled(event) or event in self._requests:
+            return
+        if (
+            hasattr(event, "get_extra")
+            and event.get_extra("provider_request") is not None
+        ):
+            self._requests[event] = None
             return
 
-        # 检查使用场景
-        usage_scope = self.config.get("usage_scope", "both")
-        is_private = event.is_private_chat()
-        if usage_scope == "group" and is_private:
-            return
-        if usage_scope == "private" and not is_private:
-            return
-
-        session_id = event.message_obj.session_id
-        msg_id = event.message_obj.message_id
-
-        # 跳过伪造消息
-        if msg_id in self.skip_debounce_msg_ids:
-            # 不在这里移除，留到 on_llm_request 移除
-            logger.debug(f"[Debounce] 检测到伪造消息（跳过状态检查）: {session_id}")
-            return
-
-        # 如果该session有消息正在等待锁，取消它（只处理最新的消息）
-        if session_id in self.waiting_msg_ids:
-            old_msg_id = self.waiting_msg_ids[session_id]
-            self.should_cancel_msg_ids.add(old_msg_id)
-            logger.debug(
-                f"[Debounce] 标记前一个等待中的消息应被取消: {session_id}, msg_id: {old_msg_id}"
-            )
-
-        # 记录当前消息正在等待锁
-        self.waiting_msg_ids[session_id] = msg_id
-
-        # 取消之前的监控任务
-        if session_id in self.monitor_tasks:
-            self.monitor_tasks[session_id].cancel()
-            del self.monitor_tasks[session_id]
-            logger.debug(f"[Debounce] 新消息到达，取消监控任务: {session_id}")
-
-        # 如果之前的请求还在处理中，标记需要丢弃其响应
-        if session_id in self.pending_llm_sessions:
-            self.discard_next_response.add(session_id)
-            logger.debug(f"[Debounce] 新消息到达，标记旧LLM响应需要丢弃: {session_id}")
-
-            # The pending request already retains its text in the buffer.
+        # AstrBot 在 waiting 钩子之后才检查模型唤醒前缀。
+        text = event.message_str or ""
+        if hasattr(self.context, "get_config"):
+            config = self.context.get_config(umo=event.unified_msg_origin)
+            provider = config.get("provider_settings", {})
+            prefix = provider.get("wake_prefix", "")
+            for wake in config.get("wake_prefix", []):
+                prefix = prefix.removeprefix(wake)
+            platform = event.get_platform_name()
+            if platform == "lark":
+                text = text.lstrip()
+            if not provider.get("enable", True) or (
+                prefix and not text.startswith(prefix) and platform != "webchat"
+            ):
+                self._requests[event] = None
+                return
+            text = text.removeprefix(prefix)
+        if text.strip() or image_components(event):
+            self._claim(event, text.strip())
 
     @filter.on_llm_request(priority=100)
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
-        """核心防抖逻辑"""
-
-        # 检查是否启用
-        if not self.config.get("enabled", True):
+        if not self._enabled(event):
             return
-
-        # 检查使用场景
-        usage_scope = self.config.get("usage_scope", "both")
-        is_private = event.is_private_chat()
-        if usage_scope == "group" and is_private:
-            return
-        if usage_scope == "private" and not is_private:
-            return
-
-        session_id = event.message_obj.session_id
-        message_text = event.message_str.strip()
-        msg_id = event.message_obj.message_id
-
-        # 清除等待记录（当前消息获得了锁）
-        if self.waiting_msg_ids.get(session_id) == msg_id:
-            del self.waiting_msg_ids[session_id]
-
-        # 优先检查：如果这条消息被标记为应该取消，加入buffer后取消
-        if msg_id in self.should_cancel_msg_ids:
-            self.should_cancel_msg_ids.remove(msg_id)
-            if not message_text and not image_components(event) and not req.image_urls:
-                event.stop_event()
+        if event in self._requests:
+            batch = self._requests[event]
+            if batch is None:
                 return
-            # 将消息加入buffer，确保它能与后续消息合并
-            buffer = self._get_buffer(session_id)
-            buffer.add(message_text, event, req.image_urls)
-            # 标记为等待状态，以便后续消息能合并
-            self.waiting_sessions.add(session_id)
-            logger.debug(
-                f"[Debounce] 消息已加入buffer但被取消（等待合并）: {session_id}, msg_id: {msg_id}"
-            )
+        else:
+            # 部分运行器只触发请求钩子。
+            text = (event.message_str or "").strip()
+            if not text and not image_components(event) and not req.image_urls:
+                return
+            if req.prompt and text.endswith(req.prompt.strip()):
+                text = req.prompt.strip()
+            batch = self._claim(event, text, req.image_urls)
+
+        current = batch.parts[-1]
+        if batch.changed.is_set() or batch.stage != "queued":
+            current.source_event = None
             event.stop_event()
             return
+        self._buffered.pop(self._session(event), None)
+        batch.stage = "judging"
+        batch.parts = [part for part in batch.parts if part.available()]
+        if not current.urls:
+            current.urls = list(req.image_urls or [])
 
-        # 检查模型是否加载成功，如果未加载则尝试加载
+        try:
+            await self._wait_for_completion(batch)
+        except asyncio.CancelledError:
+            session = self._session(event)
+            if self.buffers.get(session) is batch:
+                del self.buffers[session]
+            raise
+
+        # 超时和新消息可能在同一轮调度中完成。最后一次 await 之后再确认归属。
+        if batch.stage == "buffered":
+            self._buffered[self._session(event)] = batch
+        if batch.changed.is_set() or batch.stage == "buffered":
+            current.source_event = None
+            event.stop_event()
+            return
+        earlier = batch.parts[:-1]
+        previous = " ".join(part.text for part in earlier if part.text)
+        if previous:
+            req.prompt = " ".join(text for text in (previous, req.prompt) if text)
+        urls = [url for part in earlier for url in part.urls]
+        urls.extend(req.image_urls or current.urls)
+        req.image_urls = list(dict.fromkeys(urls))
+        batch.stage = "active"
+
+    async def _wait_for_completion(self, batch):
+        if (
+            self.config.get("classifier_backend", "onnx") != "jev"
+            and len(batch.messages) > 1
+        ):
+            return
         if self.classifier is None:
             try:
                 await self._load_classifier_async()
             except Exception as e:
                 logger.warning(f"模型加载失败，跳过防抖: {e}")
                 return
-
-        if self.classifier is None:
+        if batch.changed.is_set():
             return
-
-        if not message_text and not image_components(event) and not req.image_urls:
-            return
-
-        # 跳过伪造消息（已经是超时后主动发送的，直接通过）
-        if msg_id in self.skip_debounce_msg_ids:
-            self.skip_debounce_msg_ids.remove(msg_id)
-            # 标记正在处理LLM请求
-            self.pending_llm_sessions.add(session_id)
-            logger.debug(f"[Debounce] 伪造消息直接通过: {session_id}")
-            return
-
-        buffer = self._get_buffer(session_id)
-        threshold = self.config.get("send_threshold", 0.8)
-        timeout_seconds = self.config.get("timeout_seconds", 10)
-
-        # 关键修复：如果该会话正在等待中 OR 有LLM正在处理，将新消息添加到buffer
-        # 这样可以确保连续多条消息都能正确合并
-        should_merge = (session_id in self.waiting_sessions) or (
-            session_id in self.pending_llm_sessions
+        images = {}
+        for part in batch.parts:
+            for image in part.images or part.urls:
+                images.setdefault(image_source(image) or id(image), image)
+        score = await self._predict_score(
+            " ".join(batch.messages), list(images.values())
         )
-
-        if should_merge:
-            buffer.add(message_text, event, req.image_urls)
-            req.image_urls = list(buffer.image_urls)
-            logger.debug(
-                f"消息已添加到缓冲区: {session_id}, buffer消息数: {len(buffer.messages)}"
-            )
-
-            # 优化：如果buffer中有多条消息（说明有被取消的消息），直接发送
-            if (
-                len(buffer.messages) > 1
-                and self.config.get("classifier_backend", "onnx") != "jev"
-            ):
-                # 取消监控任务
-                if session_id in self.monitor_tasks:
-                    self.monitor_tasks[session_id].cancel()
-                    del self.monitor_tasks[session_id]
-
-                # 清除等待标记
-                self.waiting_sessions.discard(session_id)
-
-                # 直接发送合并消息
-                full_text = buffer.get_full_text()
-                req.prompt = full_text
-                logger.debug(
-                    f"[Debounce] 多条消息合并直接发送（跳过判断）: {full_text}"
-                )
-
-                # 注意：不清空buffer！等LLM成功响应后再清空
-                # 因为在响应前可能还有新消息到达,需要全部合并
-
-                # 注意：不清除discard标记！因为旧的LLM响应可能还在路上
-                # 旧响应到达时会检测到discard标记并被丢弃
-
-                # 标记该会话正在处理新的 LLM 请求
-                self.pending_llm_sessions.add(session_id)
-                return
-
-            # 只有一条消息，需要判断完整性
-            full_text = buffer.get_full_text()
-            score_send = await self._predict_score(
-                full_text, buffer.images or buffer.image_urls
-            )
-            # A remote judgment may finish after another message has arrived.
-            is_complete = (
-                score_send >= threshold and session_id not in self.waiting_msg_ids
-            )
-            logger.debug(
-                f"完整概率: {score_send:.2f} | 判定: {'发送' if is_complete else '继续等待'}"
-            )
-
-            if is_complete:
-                # 现在完整了，取消监控任务
-                if session_id in self.monitor_tasks:
-                    self.monitor_tasks[session_id].cancel()
-                    del self.monitor_tasks[session_id]
-
-                # 清除等待标记
-                self.waiting_sessions.discard(session_id)
-
-                # 修改 ProviderRequest 的 prompt 为合并后的完整文本
-                req.prompt = full_text
-                logger.debug(f"[Debounce] 合并消息发送: {full_text}")
-
-                # 注意：不清空buffer！等LLM成功响应后再清空
-
-                # 清除丢弃标记（这是新的请求，不应该被丢弃）
-                self.discard_next_response.discard(session_id)
-
-                # 标记该会话正在处理新的 LLM 请求
-                self.pending_llm_sessions.add(session_id)
-                return  # 让这条消息正常发送
-            else:
-                # 还是不完整，阻止当前消息
-                event.stop_event()
-
-                # 重新启动监控任务（因为之前的任务在 on_waiting_llm_request 中被取消了）
-                if timeout_seconds > 0 and session_id not in self.monitor_tasks:
-                    task = asyncio.create_task(
-                        self._monitor_session(session_id, timeout_seconds)
-                    )
-                    self.monitor_tasks[session_id] = task
-                    logger.debug(f"[Debounce] 重新启动监控任务: {session_id}")
-                return
-
-        # 首次收到消息，添加到buffer
-        buffer.add(message_text, event, req.image_urls)
-        req.image_urls = list(buffer.image_urls)
-        full_text = buffer.get_full_text()
-
-        # 判断完整性（异步调用）
-        score_send = await self._predict_score(
-            full_text, buffer.images or buffer.image_urls
-        )
-        is_complete = score_send >= threshold and session_id not in self.waiting_msg_ids
-        logger.debug(
-            f"完整概率: {score_send:.2f} | 判定: {'发送' if is_complete else '等待'}"
-        )
-
-        if is_complete:
-            # 完整，让消息通过（不清空buffer,等LLM响应后清空）
-            # 清除丢弃标记（这是新的请求，不应该被丢弃）
-            self.discard_next_response.discard(session_id)
-            # 标记该会话正在处理 LLM 请求
-            self.pending_llm_sessions.add(session_id)
+        if batch.changed.is_set() or score >= self.config.get("send_threshold", 0.8):
             return
-        else:
-            # 不完整，阻止发送，启动监控任务
-            event.stop_event()
-            self.waiting_sessions.add(session_id)
-
-            # 启动后台监控任务（如果还没有）
-            if timeout_seconds > 0 and session_id not in self.monitor_tasks:
-                task = asyncio.create_task(
-                    self._monitor_session(session_id, timeout_seconds)
-                )
-                self.monitor_tasks[session_id] = task
+        timeout = self.config.get("timeout_seconds", 10)
+        if timeout <= 0:
+            batch.stage = "buffered"
             return
+        batch.stage = "waiting"
+        try:
+            await asyncio.wait_for(batch.changed.wait(), timeout)
+        except asyncio.TimeoutError:
+            # 继续当前请求，保留平台的唤醒状态和回包通道。
+            pass
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
-        """LLM 响应后的钩子 - 用于丢弃过时的响应"""
-        # 检查使用场景
-        usage_scope = self.config.get("usage_scope", "both")
-        is_private = event.is_private_chat()
-        if usage_scope == "group" and is_private:
+        batch = self._requests.pop(event, None)
+        if batch is None or batch.stage != "active":
             return
-        if usage_scope == "private" and not is_private:
-            return
-
-        session_id = event.message_obj.session_id
-
-        # 检查是否需要丢弃这个回复
-        if session_id in self.discard_next_response:
-            logger.debug(f"[Debounce] 已丢弃过时的 LLM 回复: {session_id}")
-            # 输出空文本
+        batch.parts[-1].source_event = None
+        if batch.changed.is_set():
             resp.completion_text = ""
-        else:
-            # 只有成功的响应才清空buffer
-            if session_id in self.buffers:
-                self.buffers[session_id].clear()
-                logger.debug(f"[Debounce] LLM响应成功,清空buffer: {session_id}")
-
-        # 清除待处理标记(无论是否丢弃,这个LLM会话都已结束)
-        self.pending_llm_sessions.discard(session_id)
-        self.discard_next_response.discard(session_id)
-
-    async def _timeout_checker(self):
-        """后台任务：定期清理过期的缓冲区"""
-        while True:
-            await asyncio.sleep(60)  # 每分钟检查一次
-
-            timeout_seconds = self.config.get("timeout_seconds", 10)
-            if timeout_seconds <= 0:
-                continue
-
-            # 清理过期的缓冲区（超过3倍超时时间）
-            expired_sessions = []
-            for session_id, buffer in self.buffers.items():
-                if (buffer.messages or buffer.image_urls) and buffer.is_timeout(
-                    timeout_seconds * 3
-                ):
-                    expired_sessions.append(session_id)
-
-            for session_id in expired_sessions:
-                del self.buffers[session_id]
-                logger.debug(f"[防抖] 清理过期缓冲区: {session_id}")
+        session = self._session(event)
+        if self.buffers.get(session) is batch:
+            del self.buffers[session]
 
     async def terminate(self):
-        """插件卸载时的清理"""
-        tasks = list(self.monitor_tasks.values())
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self.monitor_tasks.clear()
-        if self._timeout_task:
-            self._timeout_task.cancel()
-            try:
-                await self._timeout_task
-            except asyncio.CancelledError:
-                pass
-
+        """插件卸载时唤醒并停止未放行的请求。"""
+        self._closed = True
+        for batch in self.buffers.values():
+            batch.changed.set()
         self.buffers.clear()
-        self.pending_llm_sessions.clear()
-        self.discard_next_response.clear()
-        self.skip_debounce_msg_ids.clear()
-        self.waiting_sessions.clear()
-        self.waiting_msg_ids.clear()
-        self.should_cancel_msg_ids.clear()
+        self._requests.clear()
+        self._buffered.clear()
         self.classifier = None
         logger.debug("🛑 消息防抖插件已卸载")
-
-    async def _monitor_session(self, session_id: str, timeout_seconds: int):
-        """监控会话超时，超时后伪造事件发送"""
-        try:
-            # 等待超时时间
-            await asyncio.sleep(timeout_seconds)
-
-            # 检查buffer是否还在等待（可能已被新消息触发发送）
-            if session_id not in self.waiting_sessions:
-                return
-
-            buffer = self.buffers.get(session_id)
-            if not buffer:
-                return
-
-            # 超时了，获取缓存的消息和event
-            full_text = buffer.get_full_text()
-            saved_event = buffer.event
-            saved_images = list(buffer.images)
-
-            if (not full_text and not saved_images) or not saved_event:
-                return
-
-            logger.debug(f"[Debounce] 等待超时，伪造事件发送: {session_id}")
-
-            # Keep text and images until the replay event has been submitted.
-            if await self._send_fake_event(saved_event, full_text, images=saved_images):
-                self.waiting_sessions.discard(session_id)
-                buffer.clear()
-
-        except asyncio.CancelledError:
-            # 任务被取消（有新消息到达）
-            logger.debug(f"[Debounce] 监控任务被取消: {session_id}")
-        except Exception as e:
-            logger.error(f"[Debounce] 超时发送失败: {e}")
-            import traceback
-
-            logger.error(traceback.format_exc())
-        finally:
-            # A cancelled monitor must not remove a newer replacement task.
-            if self.monitor_tasks.get(session_id) is asyncio.current_task():
-                self.monitor_tasks.pop(session_id, None)
-
-    async def _send_fake_event(
-        self, original_event: AstrMessageEvent, message_text: str, *, images=None
-    ):
-        """伪造一个消息事件并发送到EventBus"""
-        replay_id = None
-        try:
-            from astrbot.core.star.star_tools import StarTools
-            from astrbot.core.message.components import Plain
-
-            # 保留原始消息的富文本组件(图片、表情等)
-            # 只替换文本部分,保留其他富文本元素
-            original_message = original_event.message_obj.message
-            new_message_components = []
-
-            # 遍历原始消息组件,保留非Plain类型的组件(如图片、表情等)
-            for component in original_message:
-                if not isinstance(component, Plain) and not (
-                    images is not None and getattr(component, "type", None) == "Image"
-                ):
-                    new_message_components.append(component)
-            if images is not None:
-                new_message_components.extend(images)
-
-            # 在开头添加合并后的文本
-            new_message_components.insert(0, Plain(message_text))
-
-            # 创建新消息对象
-            new_message = await StarTools.create_message(
-                type=str(original_event.message_obj.type.value),
-                self_id=original_event.get_self_id(),
-                session_id=original_event.session_id,
-                sender=original_event.message_obj.sender,
-                message=new_message_components,
-                message_str=message_text,
-                group_id=original_event.get_group_id() or "",
-                message_id=original_event.message_obj.message_id,  # 伪造消息时保留真实ID
-            )
-
-            # 标记这个消息需要跳过防抖
-            self.skip_debounce_msg_ids.add(new_message.message_id)
-            replay_id = new_message.message_id
-
-            # 伪造事件并提交
-            await StarTools.create_event(
-                abm=new_message,
-                platform=original_event.get_platform_name(),
-                is_wake=True,
-            )
-
-            logger.debug(f"[Debounce] 已伪造事件发送: {message_text[:50]}")
-            return True
-
-        except Exception as e:
-            if replay_id is not None:
-                self.skip_debounce_msg_ids.discard(replay_id)
-            logger.error(f"[Debounce] 伪造事件失败: {e}")
-            import traceback
-
-            logger.error(traceback.format_exc())
-            return False
